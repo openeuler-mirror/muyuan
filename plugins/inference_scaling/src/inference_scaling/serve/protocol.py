@@ -32,6 +32,8 @@ class Conversation:
     thinking_budget: int | None = None
     enable_thinking: bool | None = None
     seed: int | None = None
+    # Optional per-request external IS dimensions: candidate_count (M), rollout_count (K), stages (S).
+    scaling: dict[str, int] | None = None
 
     def __post_init__(self) -> None:
         if self.max_tokens is not None and (type(self.max_tokens) is not int or self.max_tokens <= 0):
@@ -46,6 +48,18 @@ class Conversation:
             raise ProtocolError("reasoning_effort and thinking_budget cannot be set together")
         if self.seed is not None and (type(self.seed) is not int or not 0 <= self.seed < 2**63):
             raise ProtocolError("seed must be an integer in [0, 2**63)")
+        if self.scaling is not None:
+            if not isinstance(self.scaling, Mapping):
+                raise ProtocolError(
+                    "scaling must be an object with candidate_count, rollout_count, or stages"
+                )
+            allowed = {"candidate_count", "rollout_count", "stages"}
+            unknown = sorted(set(self.scaling) - allowed)
+            if unknown:
+                raise ProtocolError("unknown scaling fields: " + ", ".join(unknown))
+            for key, value in self.scaling.items():
+                if type(value) is not int or value <= 0:
+                    raise ProtocolError(f"scaling.{key} must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -130,7 +144,8 @@ def openai_conversation(body: Mapping[str, Any]) -> Conversation:
         raise ProtocolError("max_tokens and max_completion_tokens must agree when both are supplied")
     return Conversation(_with_system(system, messages), tools if tools and choice != "none" else None,
                         body.get("reasoning_effort"), body.get("max_tokens") if maximum is None else maximum,
-                        bool(body.get("stream")), body.get("thinking_budget"), body.get("enable_thinking"), body.get("seed"))
+                        bool(body.get("stream")), body.get("thinking_budget"), body.get("enable_thinking"),
+                        body.get("seed"), body.get("scaling"))
 
 
 def anthropic_conversation(body: Mapping[str, Any]) -> Conversation:
@@ -183,7 +198,7 @@ def anthropic_conversation(body: Mapping[str, Any]) -> Conversation:
                         tools if tools and choice.get("type") != "none" else None, effort, body.get("max_tokens"),
                         bool(body.get("stream")), thinking_options.get("budget_tokens"),
                         False if thinking_type == "disabled" else True if thinking_type == "enabled" else None,
-                        body.get("seed"))
+                        body.get("seed"), body.get("scaling"))
 
 
 _TOOL_CALL = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)

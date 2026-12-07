@@ -122,6 +122,8 @@ class GenerationRequest:
     # Execution hint only: omit intermediate events except an explicit checkpoint.
     # Scope wrappers enable them when an external parser must detect a stop boundary.
     intermediate_events: bool = True
+    # Scheduling hint only: "prefix" for short intermediate blocks, "rollout" for full completions.
+    phase: str = "rollout"
 
     def __post_init__(self) -> None:
         if self.max_new_tokens <= 0:

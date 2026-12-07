@@ -155,8 +155,8 @@ class StoppedSequenceBackend:
                         (sample.reference_token_logprobs or ())[:keep], sample.token_logprobs[:keep])
                 if end is not None:
                     done[index] = "stop"
-                elif sample.finish_reason == "rejected":
-                    done[index] = "rejected"
+                elif sample.finish_reason in {"rejected", "loop"}:
+                    done[index] = sample.finish_reason
                 elif sample.finish_reason != "stop" and len(sample.token_ids) != inner_request.max_new_tokens:
                     raise RuntimeError("generation ended without EOS or a thinking boundary")
         return [
@@ -276,8 +276,9 @@ class StoppedGenerationSession:
         tokens.extend(sample.token_ids[:keep])
         if len(tokens) > request.max_new_tokens:
             raise RuntimeError("scoped stream exceeded its generation limit")
-        finished = end is not None or len(tokens) == request.max_new_tokens
-        reason = "stop" if end is not None else "length"
+        looped = event.finished and sample.finish_reason == "loop" and end is None
+        finished = end is not None or looped or len(tokens) == request.max_new_tokens
+        reason = "stop" if end is not None else "loop" if looped else "length"
         if event.finished:
             self.slots[key] = (None if self.slots[key] is None or sample.forward_token_slots is None
                                else self.slots[key] + sample.forward_token_slots)

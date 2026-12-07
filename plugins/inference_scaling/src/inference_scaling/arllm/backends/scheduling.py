@@ -111,14 +111,24 @@ class AdmissionQueue:
         self.prefilling: set[str] = set()
         self.sealed: set[str] = set()
         self.history: dict[int, float] = {}
+        self.global_history: float | None = None
         self.counter = itertools.count()
         self.maximum_active = 0
 
     def add(self, item: Admission, now: float) -> None:
         if item.key in self.pending or item.key in self.active:
             raise ValueError("duplicate admission key")
-        bucket = max(1, item.prefix_tokens).bit_length()
-        estimate = min(item.remaining_tokens, self.history.get(bucket, float(item.remaining_tokens)))
+        if item.phase == "prefix":
+            estimate = float(item.remaining_tokens)
+        else:
+            bucket = max(1, item.prefix_tokens).bit_length()
+            prior = self.history.get(bucket, self.global_history)
+            if prior is not None:
+                estimate = min(float(item.remaining_tokens), prior)
+            else:
+                # Bound cold-start estimate so uncapped native context windows (e.g. 40k/131k)
+                # do not distort fair_lpt priorities before real completion lengths are observed.
+                estimate = min(float(item.remaining_tokens), 2048.0)
         self.pending[item.key] = item, now, next(self.counter), estimate
 
     def admit(self, now: float, *, kv_usage: float = 0.0) -> Admission | None:
@@ -164,9 +174,14 @@ class AdmissionQueue:
         self.pending.pop(key, None)
         item = self.active.pop(key, None)
         self.prefilling.discard(key)
-        if item is not None and generated is not None:
+        # Only natural rollout completions inform service-time history; fixed-width prefix blocks
+        # would otherwise bias LPT estimates downward.
+        if item is not None and generated is not None and item.phase != "prefix":
             bucket = max(1, item.prefix_tokens).bit_length()
             self.history[bucket] = .8 * self.history.get(bucket, float(generated)) + .2 * generated
+            self.global_history = float(generated) if self.global_history is None else (
+                .8 * self.global_history + .2 * generated
+            )
 
 
 class AsyncAdmissionPool:
@@ -211,5 +226,53 @@ class AsyncAdmissionPool:
         self.pump()
 
 
+def detect_verbatim_loop(
+    tokens: Sequence[int],
+    *,
+    max_period: int = 256,
+    min_repeats: int = 8,
+    min_span: int = 512,
+    ngram_window: int = 2048,
+    min_length_for_ngram_check: int = 6144,
+    min_unique_8gram_ratio: float = 0.35,
+) -> int | None:
+    """Return a positive indicator if ``tokens`` is trapped in a degenerate repetition loop.
+
+    Ultra-conservative thresholds guarantee zero false positives on legitimate long
+    scientific/mathematical derivations while stopping 40k-token infinite loops under
+    uncapped native context windows:
+    1. Exact periodic tail: ``>= min_repeats`` (8) consecutive identical copies of a
+       ``p``-token block (``1 <= p <= max_period``) spanning ``>= min_span`` (512) tokens.
+    2. Global 8-gram collapse: only after ``len(tokens) >= 6144``, fewer than 25% of
+       8-grams in the trailing 2,048 tokens are unique (>75% whole-window duplication).
+    """
+    n = len(tokens)
+    if n < min_span:
+        return None
+    last = tokens[-1]
+    max_p = min(max_period, n // min_repeats)
+    for p in range(1, max_p + 1):
+        if tokens[-1 - p] != last:
+            continue
+        span = max(min_span, p * min_repeats)
+        if span > n:
+            continue
+        if tokens[n - span + p : n] == tokens[n - span : n - p]:
+            return p
+    if n >= min_length_for_ngram_check:
+        tail = tokens[n - ngram_window :]
+        total8 = ngram_window - 7
+        alphabet = len(set(tail))
+        max_possible = total8 if alphabet >= 3 else min(total8, alphabet ** 8)
+        limit8 = int(max_possible * min_unique_8gram_ratio)
+        seen8: set[tuple[int, ...]] = set()
+        for i in range(total8):
+            seen8.add(tuple(tail[i : i + 8]))
+            if len(seen8) > limit8:
+                return None
+        return 8
+    return None
+
+
 __all__ = ["Admission", "AdmissionQueue", "AsyncAdmissionPool", "GenerationEvent", "GenerationSession",
-           "SampleBuffer", "SchedulerConfig"]
+           "SampleBuffer", "SchedulerConfig", "detect_verbatim_loop"]

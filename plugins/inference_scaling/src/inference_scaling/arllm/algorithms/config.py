@@ -1,8 +1,8 @@
 """Validated configuration of the autoregressive sampling algorithms.
 
 The model-level sampling policy lives in :mod:`inference_scaling.arllm.config`;
-these dataclasses only fix candidate/rollout counts, block sizes, horizons and
-reward temperatures of each algorithm.
+these dataclasses fix the external scaling dimensions and horizons of each
+algorithm.
 """
 
 from __future__ import annotations
@@ -67,46 +67,81 @@ class MHConfig:
 
 @dataclass(frozen=True, slots=True)
 class ConditionalISConfig:
-    """Conditional IS on a kept complete sequence (see ``conditional_is``).
+    """Left-shifted Exact-Rollout Conditional IS parameterized by ``(M, K, S)``.
 
-    Completions are both weight estimates and candidate answers, so one or two
-    per candidate usually suffice; the budget is better spent on candidates.
+    External dimensions:
+    - ``candidate_count`` (M): parallel Stage-0 candidate width.
+    - ``rollout_count`` (K): lookahead rollouts per prefix (default ``1`` for
+      exact parallel full-trajectory rollouts; ``K >= 2`` enables decaying
+      selective lookahead).
+    - ``stages`` (S): maximum number of progressive suffix refinement stages.
+
+    Internal scheduling automatically binds:
+    - parallel streaming rollouts with parameterized reward-agnostic Soft Cap
+      straggler bounding (``straggler_quorum``, ``straggler_grace``,
+      ``straggler_min_tokens``) plus backend verbatim-loop guards;
+    - clean-termination priority (preferring natural ``stop``/``eos`` completions
+      over context-truncated ``length`` or ``loop`` trajectories when available);
+    - scale-safe permutation-invariant Categorical IS selection with calibrated
+      ESS across ``M >= 2``;
+    - observed-length-adaptive single-chain progressive suffix refinement with
+      stage-scaled length gating, uncalibrated normalized dispersion gating
+      (``escalation_min_dispersion``), and geometric fresh-suffix decay.
     """
 
     candidate_count: int
     rollout_count: int
-    block_size: int
+    stages: int
     total_length: int
     reward_temperature: float
-    # Draw fresh candidates as blocks and their first completions with the other completions.
-    block_first: bool
-    # Fixed blocks are the CPU reference; two_stage bounds exploration to two pools.
-    exploration_schedule: str = "fixed"
-    # Fresh-suffix capacity; None retains weight-based allocation and the auxiliary length interval.
+    # Internal hardware KV-page base quantum; None derives from total_length and stages.
+    base_block_size: int | None = None
+    # Internal admission cap from the streaming scheduler; None leaves fanout uncapped.
     final_pool_limit: int | None = None
-    # Approximate stopping from cached prefix weights in either two-stage pool.
-    selection_ready: bool = False
-    # Complete-pool index kernel; experimental alternatives leave generation unchanged.
-    selection: str = "sir"
+    # Plan A latency controls (all optional, reward-agnostic):
+    # Clean-completion quorum fraction in (0, 1] before Soft Cap bounds streaming stragglers; None or 1.0 disables.
+    straggler_quorum: float | None = 0.75
+    # Grace multiplier >= 1.0 over the quorum-th clean completion length before cancelling stragglers.
+    straggler_grace: float = 1.15
+    # Minimum token length before Soft Cap engages (prevents interrupting short replies).
+    straggler_min_tokens: int = 256
+    # Minimum uncalibrated normalized pool dispersion in [0, 1] required to escalate into Stage s >= 1.
+    escalation_min_dispersion: float = 0.25
 
     def __post_init__(self) -> None:
-        for name in ("candidate_count", "rollout_count", "block_size", "total_length"):
+        for name in ("candidate_count", "rollout_count", "stages", "total_length"):
             require_positive(name, getattr(self, name))
-        if type(self.selection_ready) is not bool:
-            raise ValueError("selection_ready must be a boolean")
-        if self.selection_ready and (self.exploration_schedule != "two_stage" or self.block_first):
-            raise ValueError("selection_ready requires two_stage without block_first")
-        if self.selection not in {"sir", "metropolized", "block_metropolized"}:
-            raise ValueError("unknown IS selection")
-        if self.selection_ready and self.selection != "sir":
-            raise ValueError("Metropolized selection requires complete rollout weights; disable selection_ready")
-        if self.exploration_schedule not in {"fixed", "two_stage"}:
-            raise ValueError("unknown IS exploration_schedule")
-        if self.final_pool_limit is not None and (type(self.final_pool_limit) is not int or self.final_pool_limit < 1):
-            raise ValueError("final_pool_limit must be a positive integer or None")
         require_positive("reward_temperature", self.reward_temperature)
-        if self.block_size > self.total_length:
-            raise ValueError("block_size cannot exceed total_length")
+        if self.base_block_size is not None:
+            require_positive("base_block_size", self.base_block_size)
+        if self.final_pool_limit is not None:
+            require_positive("final_pool_limit", self.final_pool_limit)
+        if self.straggler_quorum is not None:
+            require_finite("straggler_quorum", self.straggler_quorum)
+            if not (0.0 < self.straggler_quorum <= 1.0):
+                raise ValueError("straggler_quorum must be in (0, 1] or None")
+        require_finite("straggler_grace", self.straggler_grace)
+        if self.straggler_grace < 1.0:
+            raise ValueError("straggler_grace must be at least 1.0")
+        require_positive("straggler_min_tokens", self.straggler_min_tokens)
+        require_finite("escalation_min_dispersion", self.escalation_min_dispersion)
+        if not (0.0 <= self.escalation_min_dispersion <= 1.0):
+            raise ValueError("escalation_min_dispersion must be in [0, 1]")
+
+    @property
+    def stage0_block_size(self) -> int:
+        """Initial Stage-0 prefix checkpoint width in tokens."""
+        if self.stages == 1:
+            return self.total_length
+        if self.base_block_size is not None:
+            return min(self.base_block_size, self.total_length)
+        divisor = 2 ** min(self.stages - 1, 10)
+        return min(1024, max(1, self.total_length // divisor))
+
+    @property
+    def beam_particles(self) -> int:
+        """Active chain count: single-chain progressive suffix refinement."""
+        return 1
 
 
 __all__ = ["ConditionalISConfig", "MHConfig"]

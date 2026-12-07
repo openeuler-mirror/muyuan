@@ -3,8 +3,7 @@
 本文集中介绍目标分布、算法步骤、关键代码和计算成本。阅读顺序：
 [入口与数据流](#alg-execution) → [MH](#alg-power-mh) / [IS](#alg-conditional-is) →
 [奖励](#alg-token-statistics) → [执行实现](#11-共同执行实现)。
-字段定义见[设置说明](../SETTINGS.md)，结果见[质量对照](../reports/QWEN38_IS_SELECTION.md)与
-[服务性能](../reports/QWEN38_IS_SERVING.md)。
+字段定义见[设置说明](../SETTINGS.md)。
 
 ## 1. 统一记号与实现边界
 
@@ -513,7 +512,7 @@ $`[0,+\infty]`$。已确定的槽位提供精确权重。各范围相加给出 $
 [`StatisticRecorder`](../../src/inference_scaling/arllm/backends/statistics.py) 以当前池、未决完整候选及已提交请求所需的
 前缀统计作为保留集合，包括尚未产生首 token 的请求；旧记录超过该集合所需大小时压缩缓存。
 算法的历史轮次只保存标量摘要，关闭会话后保留最终选中序列的统计。
-执行成本对照见[昇腾实验报告](../reports/ASCEND_IS_INFRA.md#ensemble-pipeline-results)。
+执行成本对照见归档分支 `archive/legacy-reports-202611` 的昇腾历史实验报告。
 
 <a id="ensemble-initial-strata"></a>
 ### 5.2 完整候选池的分层初始化
@@ -587,7 +586,7 @@ token 直接用原生采样器生成。每步重新抽数，避免反复展开�
 
 `trace.initialization_statistics` 记录参与候选数、受限 token 数、结束时未解除的区间数和累计概率舍入误差。
 自然结束时区间可以尚未解除，其状态仍会清理。有限分布审计与单卡/双卡检查见
-[初始化比较](../reports/ASCEND_IS_INFRA.md#stratified-initialization)。
+归档分支 `archive/legacy-reports-202611` 中的早期初始化比较。
 
 <a id="ensemble-persistent-strata"></a>
 ### 5.3 后续更新保留分层
@@ -642,7 +641,7 @@ A_j=\min\left\{1,
 
 分层依据是基础概率区间，与语义类别并不等同；同一高概率序列也可能横跨多个区间。保持各层有候选有助于减少候选聚集，
 但 5.2 节独立分层的方差界不能直接用于经过 MH 更新的池。有限预算的 TV 与不同序列数改善来自
-[精确枚举比较](../reports/ASCEND_IS_INFRA.md#persistent-strata)，存在反例；真实模型上的准确率和耗时仍需分别评价。
+归档分支 `archive/legacy-reports-202611` 中的早期精确枚举比较，存在反例；真实模型上的准确率和耗时仍需分别评价。
 
 <a id="ensemble-nonself"></a>
 ### 5.4 排除原轨迹的后缀更新
@@ -713,7 +712,7 @@ if plan is not None:
 **收益范围。** 固定其他候选时，每个槽位的非对角转移概率不小于原更新：对应正反流量分别除以
 $`a(y)\leq1`$ 和 $`a(y')\leq1`$，二者的最小值也不会减小。这减少无变化更新，但不能推出有序整轮的所有有限步 TV
 都更小，也不保证相同墙钟成本或更多不同序列。固定期望 token 预算的分布误差和真机成本分别见
-[后缀更新比较](../reports/ASCEND_IS_INFRA.md#nonself-suffix)。
+归档分支 `archive/legacy-reports-202611` 中的早期后缀更新比较。
 
 <a id="alg-conditional-is"></a>
 ## 6. 条件 IS
@@ -1023,14 +1022,14 @@ K=1 且各块互异时，两个 Metropolized 核相同；K>1 时，按块选择�
 实现见 [`select_metropolized`](../../src/inference_scaling/shared/sampling/conditional_is.py)，真机对照使用
 [`benchmark_is_gpu.py --study selection`](../../scripts/benchmark_is_gpu.py)；同核 Self-Certainty 对照使用
 `--study selection-self-certainty`，通过 `--modes` 选择逐条 K=1 / K=2 或按块 K=2。100 题、12 种方法的正确率、论证质量与成本对照见
-[选择策略与奖励报告](../reports/QWEN38_IS_SELECTION.md)；两种核保持非默认选项。
+归档分支 `archive/legacy-reports-202611` 的早期选择策略与奖励报告；两种核保持非默认选项。
 
 ### 历史探索选项
 
 同块多补全复用、数量/权重完成配额、候选内超发、末条随机筛选及单池选择已退出主线。
 当前维护两阶段完整探索、可选提前选择及上述完整池选择核；固定块保留为 CPU 参考。旧选项的算法与实现见
 [历史版本](https://github.com/xchang1121/inference_scaling/blob/a68a157/docs/methods/ALGORITHMS.md)，实测记录保留在
-[昇腾报告](../reports/ASCEND_IS_INFRA.md)。退出主线表示收紧维护范围，不否定已记录的局部收益。
+归档分支 `archive/legacy-reports-202611` 的早期昇腾报告。退出主线表示收紧维护范围，不否定已记录的局部收益。
 
 <a id="alg-logit-adjustment"></a>
 ### 6.1 可枚举候选的 logit adjustment
@@ -1418,7 +1417,7 @@ AR-LLM 由 `ar.engine.backend` 选择引擎，vLLM 再由 `ar.engine.vllm.asynch
 Consilience 的逐 token 统计量；已采样 token 同时位于 top-K 时，重复项只按 top-K 原集合计入一次。
 采样温度和词表惩罚仍由引擎先处理。该路径使用常规 worker，支持异步调度；与下述读取原始 logits 的融合统计路径分开。
 执行细节和输出律保持条件见[调度说明](ROLLOUT_SCHEDULING.md#compact-output)，结果见
-[CPU 输出层测试](../reports/RTX3090_ROLLOUT_INFRA.md#infra-cpu-output)。
+归档分支 `archive/legacy-reports-202611` 的早期 CPU 输出层测试记录。
 
 <a id="infra-fused-logprobs"></a>
 #### 11.3.1 融合概率记录
