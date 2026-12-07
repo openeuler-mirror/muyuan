@@ -28,12 +28,16 @@ class TokenStatisticReward:
     statistic: TokenStatistic
     thinking_format: OutputParser | None = None
     scope: Literal["thinking", "full"] = "thinking"
+    # Optional additive penalty applied in thinking scope when a completion does not close thinking cleanly.
+    incomplete_penalty: float = 0.0
 
     def __post_init__(self) -> None:
         if self.scope not in {"thinking", "full"}:
             raise ValueError("the reward scope must be thinking or full")
         if self.scope == "thinking" and self.thinking_format is None:
             raise ValueError("the thinking scope needs a thinking format")
+        if not isfinite(self.incomplete_penalty) or self.incomplete_penalty < 0:
+            raise ValueError("incomplete_penalty must be finite and non-negative")
 
     def __call__(self, prompt: TokenSequence, completion: TokenSequence) -> float:
         return self.batch(prompt, (completion,))[0]
@@ -60,24 +64,34 @@ class TokenStatisticReward:
         raise NotImplementedError
 
     def batch(self, prompt: TokenSequence, completions: Sequence[TokenSequence]) -> tuple[float, ...]:
-        spans = [self.span(prompt, tuple(completion))[:2] for completion in completions]
-        scored = [index for index, (start, end) in enumerate(spans) if start < end]
+        span_rows = [self.span(prompt, tuple(completion)) for completion in completions]
+        scored = [index for index, (start, end, _) in enumerate(span_rows) if start < end]
         # A span's statistics come with the context before it, so the completion is read up to the span's end.
         rows = self.backend.token_statistics([ScoreRequest(tuple(prompt), tuple(
-            tuple(completions[index][: spans[index][1]]) for index in scored))], self.statistic) if scored else []
-        if len(rows) != len(scored) or any(len(row) != spans[index][1] for index, row in zip(scored, rows)):
+            tuple(completions[index][: span_rows[index][1]]) for index in scored))], self.statistic) if scored else []
+        if len(rows) != len(scored) or any(len(row) != span_rows[index][1] for index, row in zip(scored, rows)):
             raise RuntimeError("backend returned invalid token statistics")
         rewards = [0.0] * len(completions)
         for index, row in zip(scored, rows):
-            rewards[index] = self.reduce(row[spans[index][0] :])
+            value = self.reduce(row[span_rows[index][0] :])
+            if self.incomplete_penalty > 0.0 and span_rows[index][2] is not None:
+                value -= self.incomplete_penalty
+            rewards[index] = value
+        if self.incomplete_penalty > 0.0:
+            for index, (start, end, reason) in enumerate(span_rows):
+                if start >= end and reason is not None:
+                    rewards[index] = -self.incomplete_penalty
         return tuple(rewards)
 
     def describe(self) -> dict[str, object]:
-        return {
+        description: dict[str, object] = {
             "model_id": self.backend.model_id, "policy_id": self.statistic.policy.policy_id,
             "top_k": self.statistic.top_k, "scope": self.scope, "fallback": "full_sequence",
             "thinking_format": self.thinking_format.describe() if self.thinking_format is not None else None,
         }
+        if self.incomplete_penalty > 0.0:
+            description["incomplete_penalty"] = self.incomplete_penalty
+        return description
 
     def cached_prefix(self, prompt: TokenSequence, prefix: TokenSequence) -> float | None:
         """A running confidence proxy for scheduling, separate from the complete-sequence reward.
@@ -102,24 +116,71 @@ class TokenStatisticReward:
 
 @dataclass(frozen=True, slots=True)
 class SelfCertaintyReward(TokenStatisticReward):
-    """Self-Certainty (arXiv:2502.18581): the mean KL divergence of the next-token distribution from uniform.
+    """Self-Certainty (arXiv:2502.18581): KL divergence of the next-token distribution from uniform.
 
-    It rewards a model that was decided at every step over the whole
-    vocabulary, whichever token it sampled; the mean keeps it independent of the length.
+    Supports three length-invariant reductions over the per-token Self-Certainty
+    trajectory:
+    - ``"mean"`` (default): arithmetic mean across all scored tokens.
+    - ``"tail_mean"``: lower-tail mean of the lowest ``tail_fraction`` tokens
+      (after skipping ``skip_fraction`` opening tokens), focusing on reasoning
+      uncertainty bottlenecks rather than boilerplate tokens.
+    - ``"final_window"``: convex combination ``(1 - final_weight) * body_mean +
+      final_weight * final_window_mean``, rewarding both overall clarity and
+      late-stage convergence.
     """
+
+    aggregation: Literal["mean", "tail_mean", "final_window"] = "mean"
+    tail_fraction: float = 0.25
+    window_fraction: float = 0.2
+    final_weight: float = 0.5
+    skip_fraction: float = 0.05
+    # Multiply KL by score_temperature so pairwise reward gaps stay scale-invariant across sampling temperatures T.
+    temperature_normalized: bool = False
 
     def __post_init__(self) -> None:
         TokenStatisticReward.__post_init__(self)
         if self.statistic.top_k is not None:
             raise ValueError("Self-Certainty reads the whole vocabulary, not a top-K confidence")
+        if self.aggregation not in {"mean", "tail_mean", "final_window"}:
+            raise ValueError("Self-Certainty aggregation must be mean, tail_mean or final_window")
+        if not isfinite(self.tail_fraction) or not 0 < self.tail_fraction <= 1:
+            raise ValueError("Self-Certainty tail_fraction must be in (0, 1]")
+        if not isfinite(self.window_fraction) or not 0 < self.window_fraction <= 1:
+            raise ValueError("Self-Certainty window_fraction must be in (0, 1]")
+        if not isfinite(self.final_weight) or not 0 <= self.final_weight <= 1:
+            raise ValueError("Self-Certainty final_weight must be in [0, 1]")
+        if not isfinite(self.skip_fraction) or not 0 <= self.skip_fraction < 1:
+            raise ValueError("Self-Certainty skip_fraction must be in [0, 1)")
 
     def reduce(self, values: Sequence[float]) -> float:
         if not all(isfinite(value) for value in values):
             raise ValueError("Self-Certainty requires finite confidences")
-        return fsum(values) / len(values)
+        scale = float(self.statistic.policy.temperature) if self.temperature_normalized else 1.0
+        if self.aggregation == "mean":
+            return scale * (fsum(values) / len(values))
+        skipped = min(len(values) - 1, int(len(values) * self.skip_fraction))
+        body = values[skipped:]
+        if self.aggregation == "tail_mean":
+            count = max(1, int(len(body) * self.tail_fraction))
+            return scale * (fsum(sorted(body)[:count]) / count)
+        window = max(1, int(len(body) * self.window_fraction))
+        body_mean = fsum(body) / len(body)
+        final_mean = fsum(body[-window:]) / window
+        return scale * ((1.0 - self.final_weight) * body_mean + self.final_weight * final_mean)
 
     def describe(self) -> dict[str, object]:
-        return {"source": "model_self_certainty", **TokenStatisticReward.describe(self)}
+        description: dict[str, object] = {"source": "model_self_certainty", **TokenStatisticReward.describe(self)}
+        if self.temperature_normalized:
+            description["temperature_normalized"] = True
+        if self.aggregation != "mean":
+            description["aggregation"] = self.aggregation
+            description["skip_fraction"] = self.skip_fraction
+            if self.aggregation == "tail_mean":
+                description["tail_fraction"] = self.tail_fraction
+            else:
+                description["window_fraction"] = self.window_fraction
+                description["final_weight"] = self.final_weight
+        return description
 
 
 @dataclass(frozen=True, slots=True)

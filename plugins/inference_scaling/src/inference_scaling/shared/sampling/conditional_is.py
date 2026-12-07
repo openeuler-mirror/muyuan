@@ -1,9 +1,10 @@
-"""Conditional SIR weights and selection, independent of the generation backend.
+"""Conditional IS weights, calibrated Categorical IS selection, and resampling.
 
-A step weighs each candidate block by the mean ``exp(reward / temperature)`` of
-its completions, selects a candidate in proportion to that weight and one of its
-completions in proportion to the completion's own weight, so it selects a whole
-suffix in proportion to its reward weight.
+Independent of the generation backend. Each candidate block is weighted by the
+mean ``exp(reward / temperature)`` of its completions; selection uses
+permutation-invariant exact Categorical IS with scale-safe ESS temperature
+calibration, while keeping block-Metropolized and systematic resampling helpers
+available.
 """
 
 from __future__ import annotations
@@ -100,21 +101,6 @@ def weigh(blocks: Sequence[TokenSequence],
                  for block, group in zip(blocks, completions, strict=True))
 
 
-def select(candidates: Sequence[ConditionalCandidate], seeds: SeedStream, *key: object) -> tuple[int, int]:
-    """A candidate in proportion to its weight and one of its completions in proportion to the completion's weight.
-
-    A completion is drawn for every candidate, so the kept one does not depend on which candidate is selected.
-    """
-
-    completions = [categorical_index_from_uniform(
-        normalize_log_weights([rollout.log_weight for rollout in candidate.rollouts]),
-        float(seeds.generator(*key, "candidate", index, "completion").random()),
-    ) for index, candidate in enumerate(candidates)]
-    selected = categorical_index_from_uniform(normalize_log_weights([candidate.log_weight for candidate in candidates]),
-                                              float(seeds.generator(*key, "select").random()))
-    return selected, completions[selected]
-
-
 def _metropolized_probabilities(weights: NDArray[np.float64]) -> NDArray[np.float64]:
     # Sum complements directly: total - weight loses small off-diagonal masses.
     leave_out = np.array([fsum(float(w) for j, w in enumerate(weights) if i != j)
@@ -130,14 +116,13 @@ def _metropolized_probabilities(weights: NDArray[np.float64]) -> NDArray[np.floa
 
 
 def select_metropolized(candidates: Sequence[ConditionalCandidate], seeds: SeedStream, *key: object,
-                       group_blocks: bool = False) -> tuple[int, int]:
-    """One index update from candidate zero's first complete rollout.
+                        group_blocks: bool = True) -> tuple[int, int]:
+    """One block-Metropolized index update from candidate zero's first complete rollout.
 
-    Leaf mass is exp(log_weight) / group_size, including terminal one-leaf
-    groups. The update preserves SIR's conditional index distribution; one
-    update from a base sample need not reduce finite-budget error or raise
-    answer accuracy. Grouping sums identical blocks' masses, then samples a
-    leaf conditionally. It never drops duplicate mass or uses partial scores.
+    Leaf mass is ``exp(log_weight) / group_size``, including terminal one-leaf
+    groups. Grouping sums identical blocks' masses, applies the Metropolized
+    transfer across distinct blocks, then samples a leaf conditionally inside
+    the chosen block.
     """
     if not candidates or any(not candidate.rollouts for candidate in candidates):
         raise ValueError("Metropolized selection requires non-empty candidate groups")
@@ -159,5 +144,181 @@ def select_metropolized(candidates: Sequence[ConditionalCandidate], seeds: SeedS
     return labels[chosen]
 
 
-__all__ = ["ConditionalCandidate", "ConditionalISResult", "ConditionalISStep", "RolloutEvaluation", "select",
-           "select_metropolized", "weigh"]
+def calibrate_reward_temperature(
+    reward_groups: Sequence[Sequence[float]],
+    base_temperature: float,
+    *,
+    min_scale: float = 0.5,
+    max_scale: float = 4.0,
+    min_ess: float = 1.35,
+    max_ess_fraction: float = 0.85,
+) -> float:
+    """Calibrate an effective reward temperature keeping candidate ESS in a healthy band.
+
+    Symmetric (permutation-invariant) over candidate groups. Returns
+    ``base_temperature`` unchanged whenever its effective sample size is already
+    inside ``[min(min_ess, 0.7 * M), max_ess_fraction * M]``.
+    """
+    m = len(reward_groups)
+    if m < 2 or any(not group for group in reward_groups):
+        return base_temperature
+
+    def ess(tau: float) -> float:
+        group_logs = [logmeanexp([value / tau for value in group]) for group in reward_groups]
+        weights = normalize_log_weights(group_logs)
+        denom = fsum(w * w for w in weights)
+        return 1.0 / denom if denom > 0 else float(m)
+
+    low_target = min(min_ess, 0.7 * m)
+    high_target = max(low_target, max_ess_fraction * m)
+    ess_base = ess(base_temperature)
+    if low_target <= ess_base <= high_target:
+        return base_temperature
+    if ess_base < low_target:
+        lo, hi = base_temperature, base_temperature * max_scale
+        if ess(hi) <= low_target:
+            return hi
+        for _ in range(24):
+            mid = 0.5 * (lo + hi)
+            if ess(mid) < low_target:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+    lo, hi = base_temperature * min_scale, base_temperature
+    if ess(lo) >= high_target:
+        return lo
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        if ess(mid) > high_target:
+            hi = mid
+        else:
+            lo = mid
+    return 0.5 * (lo + hi)
+
+
+def resample_particles(
+    candidates: Sequence[ConditionalCandidate],
+    count: int,
+    seeds: SeedStream,
+    *key: object,
+) -> list[tuple[int, int]]:
+    """Systematic resampling of ``count`` (candidate_idx, rollout_idx) pairs.
+
+    Preserves exact marginal importance weights while minimizing resampling
+    variance and avoiding premature mode collapse relative to i.i.d. draws.
+    When the same candidate group is selected multiple times, its completions
+    are also drawn systematically to retain suffix diversity.
+    """
+    if count <= 0:
+        raise ValueError("particle count must be positive")
+    if not candidates or any(not candidate.rollouts for candidate in candidates):
+        raise ValueError("particle resampling requires non-empty candidate groups")
+    probs = normalize_log_weights([candidate.log_weight for candidate in candidates])
+    base_u = float(seeds.generator(*key, "systematic_groups").random())
+    selected_groups: list[int] = []
+    for slot in range(count):
+        u = min(1.0 - 1e-15, (base_u + slot) / count)
+        selected_groups.append(categorical_index_from_uniform(probs, u))
+
+    # Count multiplicity per group so replicated groups draw systematically across rollouts.
+    multiplicity: dict[int, int] = {}
+    for g in selected_groups:
+        multiplicity[g] = multiplicity.get(g, 0) + 1
+    group_completions: dict[int, list[int]] = {}
+    for g, copies in multiplicity.items():
+        r_probs = normalize_log_weights([rollout.log_weight for rollout in candidates[g].rollouts])
+        u0 = float(seeds.generator(*key, "candidate", g, "systematic_completion").random())
+        group_completions[g] = [
+            categorical_index_from_uniform(r_probs, min(1.0 - 1e-15, (u0 + slot) / copies))
+            for slot in range(copies)
+        ]
+    cursors: dict[int, int] = {}
+    pairs: list[tuple[int, int]] = []
+    for g in selected_groups:
+        pos = cursors.get(g, 0)
+        cursors[g] = pos + 1
+        pairs.append((g, group_completions[g][pos]))
+    return pairs
+
+
+def select_categorical_cis(
+    candidates: Sequence[ConditionalCandidate],
+    seeds: SeedStream,
+    *key: object,
+    eligible_indices: Sequence[int] | None = None,
+) -> tuple[int, int]:
+    """Exact permutation-invariant Categorical IS selection over ``(candidate, rollout)`` pairs.
+
+    Each rollout carries leaf log-weight ``log_weight - log(len(candidate.rollouts))``
+    so candidate group mass matches ``weigh(...)`` without any index-order bias
+    (including at ``M = 2``). When ``eligible_indices`` is provided, selection is
+    restricted to those candidate indices (e.g., clean non-truncated completions).
+    """
+    if not candidates or any(not candidate.rollouts for candidate in candidates):
+        raise ValueError("Categorical IS selection requires non-empty candidate groups")
+    indices = list(range(len(candidates))) if eligible_indices is None else list(eligible_indices)
+    if not indices:
+        raise ValueError("Categorical IS selection requires at least one eligible candidate")
+    labels = [(m, k) for m in indices for k in range(len(candidates[m].rollouts))]
+    logs = [candidates[m].rollouts[k].log_weight - log(len(candidates[m].rollouts)) for m, k in labels]
+    if not all(np.isfinite(val) for val in logs):
+        raise ValueError("Categorical IS selection requires finite complete rollout weights")
+    if len(labels) == 1:
+        return labels[0]
+    probs = normalize_log_weights(logs)
+    u = float(seeds.generator(*key, "categorical_cis").random())
+    return labels[categorical_index_from_uniform(probs, u)]
+
+
+def calibrate_pool_temperature(
+    reward_groups: Sequence[Sequence[float]],
+    base_temperature: float,
+    *,
+    min_scale: float = 0.20,
+    max_scale: float = 4.0,
+    max_ess_fraction: float = 0.45,
+) -> float:
+    """Scale-safe symmetric temperature calibration for candidate pools of any size ``>= 2``.
+
+    Prevents both greedy reward-hacking (too low ESS) and near-uniform dilution
+    (too high ESS) across verifier-free rewards of differing scales while bounding
+    downward sharpening at ``min_scale`` (default ``0.20``).
+    """
+    m = len(reward_groups)
+    if m >= 3:
+        eff_max_frac = min(max_ess_fraction, 2.0 / m)
+        return calibrate_reward_temperature(
+            reward_groups,
+            base_temperature,
+            min_scale=min_scale,
+            max_scale=max_scale,
+            min_ess=1.35,
+            max_ess_fraction=max(eff_max_frac, 1.45 / m),
+        )
+    if m == 2:
+        return calibrate_reward_temperature(
+            reward_groups,
+            base_temperature,
+            min_scale=min_scale,
+            max_scale=max_scale,
+            min_ess=1.15,
+            max_ess_fraction=0.72,
+        )
+    return base_temperature
+
+
+__all__ = [
+    "CandidateSummary",
+    "ConditionalCandidate",
+    "ConditionalISResult",
+    "ConditionalISStep",
+    "RolloutEvaluation",
+    "RolloutSummary",
+    "calibrate_pool_temperature",
+    "calibrate_reward_temperature",
+    "resample_particles",
+    "select_categorical_cis",
+    "select_metropolized",
+    "weigh",
+]

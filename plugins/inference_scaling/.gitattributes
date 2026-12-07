@@ -1,2 +1,10 @@
 *.sh text eol=lf
 *.bash text eol=lf
+
+# Keep script and test source bytes stable across Windows and Unix checkouts.
+/scripts/**/*.py text eol=lf
+/tests/**/*.py text eol=lf
+
+# Preserve audit hashes across Windows and Unix checkouts.
+/experiments/qwen38-20261106/** -text
+/experiments/qwen38-20261106/full/* -diff
