@@ -58,7 +58,6 @@ class MetaToolCompiler:
         flow_signature = flow_analysis.span_signature(0, expected_steps - 1)
 
         properties: dict[str, Any] = {}
-        required: list[str] = []
         series_to_input: dict[tuple[str, ...], str] = {}
         used_names: set[str] = set()
         free_text_inputs: set[str] = set()
@@ -202,7 +201,6 @@ class MetaToolCompiler:
                             f"{_display_path(path)}"
                         ),
                     }
-                required.append(input_name)
                 if parameterize_runtime_argument:
                     runtime_local_inputs.append(input_name)
                 if evidence is not None and evidence.kind == "free_text":
@@ -289,7 +287,7 @@ class MetaToolCompiler:
             input_schema={
                 "type": "object",
                 "properties": properties,
-                "required": required,
+                "required": list(properties),
                 "additionalProperties": False,
             },
             steps=tuple(steps),

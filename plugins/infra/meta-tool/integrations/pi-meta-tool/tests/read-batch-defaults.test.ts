@@ -8,6 +8,64 @@ import { loadConfig, saveState } from "../src/config.ts";
 import { loadExecutionUserCatalog } from "../src/read-batch-catalog.ts";
 import { isCallerBoundReadBatch } from "../src/read-batches.ts";
 import { metaToolFingerprint } from "../src/router.ts";
+import { executionDispatcher, programmaticCallTool } from "../src/pi-tool-call.ts";
+
+test("nested dispatch keeps the host receiver, abort signal and error outcome", async () => {
+	const signal = new AbortController().signal;
+	const args = { path: "example.txt" };
+	const failure = { content: [{ type: "text" as const, text: "blocked" }], details: {} };
+	const ctx = {
+		async executeTool(name: string, params: unknown, options: { signal?: AbortSignal }) {
+			assert.equal(this, ctx);
+			assert.equal(name, "read");
+			assert.equal(params, args);
+			assert.equal(options.signal, signal);
+			return { result: failure, isError: true };
+		},
+	};
+	assert.deepEqual(await programmaticCallTool({}, ctx)!("read", args, signal), { ...failure, isError: true });
+	const patched = {
+		async callTool(_name: string, _args: unknown, actualSignal?: AbortSignal) {
+			assert.equal(this, patched);
+			assert.equal(actualSignal, signal);
+			return { content: [], details: {}, isError: false };
+		},
+	};
+	assert.equal((await programmaticCallTool(patched, ctx)!("read", args, signal)).isError, false);
+	assert.equal(programmaticCallTool({}, {}), undefined);
+});
+
+test("a legacy host requires explicit project consent for every local execution", async () => {
+	const cwd = await mkdtemp(join(tmpdir(), "bate-unhooked-"));
+	try {
+		const dir = join(cwd, ".pi/meta-tool");
+		await mkdir(dir, { recursive: true });
+		const ctx = { cwd, isProjectTrusted: () => true };
+		let batch: any, localCalls = 0;
+		const pi = { registerTool(tool: any) { batch = tool; }, on() {} };
+		const params = { ranges: [{ path: "a", offset: 1, limit: 1 }, { path: "b", offset: 1, limit: 1 }] };
+		registerReadBatch(pi, async () => {
+			localCalls++;
+			return { content: [{ type: "text", text: JSON.stringify(params.ranges.map(r => ({ ...r, result: "ok" }))) }], details: {} };
+		});
+		for (const consent of [undefined, false, "true"]) {
+			const admission = { allow_legacy_unhooked_execution: consent };
+			await writeFile(join(dir, "config.json"), JSON.stringify({ admission }));
+			assert.throws(() => executionDispatcher(pi, ctx, admission), /tool_call hooks/);
+			await assert.rejects(() => batch.execute("blocked", params, undefined, undefined, ctx), /tool_call hooks/);
+			assert.equal(localCalls, 0);
+		}
+		const admission = { allow_legacy_unhooked_execution: true };
+		await writeFile(join(dir, "config.json"), JSON.stringify({ admission }));
+		await batch.execute("allowed", params, undefined, undefined, ctx);
+		assert.equal(localCalls, 1);
+		const blockedCtx = { ...ctx, executeTool: async () => ({
+			result: { content: [{ type: "text", text: "host denied" }] }, isError: true,
+		}) };
+		await assert.rejects(() => batch.execute("host-denied", params, undefined, undefined, blockedCtx), /host denied/);
+		assert.equal(localCalls, 1, "host rejection must never retry the local runner");
+	} finally { await rm(cwd, { recursive: true, force: true }); }
+});
 
 test("fresh Static and Online workspaces have all three portable read batches", async () => {
 	const cwd = await mkdtemp(join(tmpdir(), "bate-batch-defaults-"));
@@ -81,7 +139,7 @@ test("batch entry executes pinned compositions and respects disable and trust", 
 				}))) }] };
 			},
 		};
-		registerReadBatch(pi);
+		registerReadBatch(pi, async () => assert.fail("Unexpected legacy dispatch"));
 		const refresh = async (event: string) => { for (const hook of hooks.get(event) ?? []) await hook({}, ctx); };
 		await refresh("session_start");
 		assert(active.includes("meta_tool_read_batch"));

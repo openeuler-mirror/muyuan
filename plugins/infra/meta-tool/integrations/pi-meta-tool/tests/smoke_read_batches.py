@@ -39,6 +39,9 @@ def main():
                       "catalog": {"userCatalogDir": str(cwd / "missing-catalog")}}
             if online is not None:
                 config["online"] = {"enabled": online}
+            legacy_opt_in = name in {"static-main", "online-worker-wrapper"}
+            if legacy_opt_in:
+                config["admission"] = {"allow_legacy_unhooked_execution": True}
             if disabled:
                 config["admission"] = {"policy": {"allow_caller_bound_read_batches": False}}
             if name != "fresh-default":
@@ -58,7 +61,7 @@ def main():
                            META_TOOL_PI_EXTRA_EXTENSIONS=str(extension), GOAL_PLUS_PI_ROLE="worker")
             command += ["--offline", "--approve", "--no-session", "--no-extensions", "--no-skills",
                         "--no-prompt-templates", "--no-themes", "--no-context-files",
-                        "--provider", "openai", "--model", "gpt-4o-mini", "--thinking", "off", "--mode", "json"]
+                        "--provider", "bate-probe", "--model", "probe", "--thinking", "off", "--mode", "json"]
             if not worker:
                 command += ["--extension", str(extension)]
             command += ["--extension", str(probe), "--print", "read-batch wiring probe"]
