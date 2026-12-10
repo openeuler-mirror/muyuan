@@ -19,7 +19,9 @@ The [dispatch guide](docs/safe-dispatch.md) covers host admission, execution
 policy and optional bounded read compositions.
 The [Pi adapter](integrations/pi-meta-tool/README.md) adds Static and Online
 operation, live trajectory collection, versioned catalogs, search/run tools
-and default 2/3/4-read batching, including worker extension propagation.
+and 2/3/4-range reads, including worker extension propagation. Batching is
+enabled by default on hosts with nested dispatch. Hosts without it require
+explicit project consent for local execution.
 The [Codex adapter](integrations/codex/README.md) provides Static catalogs and
 Online learning from explicitly configured rollouts over read-only stdio MCP
 primitives. It has stable search/run tools and optional file-read bindings;
@@ -46,18 +48,22 @@ algorithm repository or absolute filesystem path is required.
 
 ## Install and verify
 
-From this directory, install for either host (Linux/macOS, Python 3.11+):
+From this directory, install for the desired hosts (Linux/macOS, Python 3.11+):
 
 ```bash
 python3 install.py --pi --project /absolute/path/to/your/project
 python3 install.py --codex --project /absolute/path/to/your/project
+python3 install.py --opencode --project /absolute/path/to/your/project
 ```
 
-Both flags can be combined. `bash install.sh` accepts the same arguments.
+All three host flags can be combined. `bash install.sh` accepts the same arguments.
 Pi additionally requires Node.js 22.18+ and npm. The installer prepares runtime
-dependencies and project registration; it does not install Pi/Codex themselves.
+dependencies and project registration; install your agent separately.
 Open a new trusted project session: Pi `/meta-tool`; Codex select `meta-tool`
-from the skill menu or use `$meta-tool on`. See [installation details](README_zh.md).
+from the skill menu or use `$meta-tool on`. OpenCode 2.x loads the project plugin through its V2 server plugin API.
+Batch reads and workflow execution require the permission API introduced in 2.0.29.
+End-to-end Online learning was verified on 2.0.29, 2.1.0, 2.2.6 and 2.2.7.
+For Static, Online and session imports, see the [OpenCode guide](integrations/opencode/README.md). See [installation details](README_zh.md).
 
 For development, install the package and its test dependencies:
 

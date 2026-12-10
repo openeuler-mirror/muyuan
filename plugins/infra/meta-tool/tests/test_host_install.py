@@ -99,3 +99,21 @@ def test_pi_can_be_added_after_codex_without_losing_mcp_extra(tmp_path, monkeypa
     assert any(c[-1] == str(installer.SOURCE) + "[codex]" for c in calls)
     assert json.loads((tmp_path / ".pi/settings.json").read_text())["packages"] == [
         str(runtime / "integrations/pi-meta-tool")]
+
+
+def test_opencode_is_composable_idempotent_and_project_local(tmp_path, monkeypatch):
+    all_hosts = options(tmp_path, codex=True, opencode=True, dry_run=True)
+    assert installer.install(all_hosts)["targets"] == ["pi", "codex", "opencode"]
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(installer.subprocess, "run", lambda *args, **kw: None)
+    local = options(tmp_path, pi=False, opencode=True, opencode_mode="online")
+    assert installer.install(local)["targets"] == ["opencode"]
+    state = tmp_path / ".meta-tool/opencode"
+    cfg = json.loads((state / "config.json").read_text())
+    cfg["approved_meta_tools"] = {"reviewed": "keep"}
+    installer.write_object(state / "config.json", cfg)
+    installer.deploy_opencode(tmp_path, None)
+    assert json.loads((state / "config.json").read_text()) == cfg
+    assert (tmp_path / ".opencode/plugins/bate-meta-tool/index.js").is_file()
+    assert not (tmp_path / ".pi").exists() and not (tmp_path / ".codex").exists()
+    assert not (tmp_path / "opencode.json").exists()

@@ -29,6 +29,18 @@ See the [Chinese guide](../../README_zh.md) for generated paths and conflicts.
 Add `--codex` to install both hosts. Close running sessions before reinstalling;
 both hosts share the Python runtime. Global host settings are not modified.
 
+The adapter uses `pi.callTool` when available, then the session's `ctx.executeTool`
+on hosts such as stock Pi 1.5.2. These dispatchers let Pi apply tool hooks to
+each step of a workflow or 2–4-range read batch.
+
+Hosts without nested dispatch, including stock Pi 0.84.2, use ordinary Pi tools
+by default. A trusted project can explicitly set
+`admission.allow_legacy_unhooked_execution` to the boolean `true` in
+`.pi/meta-tool/config.json` to allow the plugin to invoke active SDK built-ins
+and its connected MCP tools directly. In this mode Pi's `tool_call` hooks see
+only the outer call. Leave the flag disabled for projects that rely on those
+hooks to control access to individual tools or file paths.
+
 For development, the explicit source-loading route is still available (start
 from the plugin root):
 
@@ -81,7 +93,7 @@ from the repository root.
 
 For a real Pi main/worker-wrapper check without model calls, run
 `python3 tests/smoke_read_batches.py --pi /path/to/pi` here. It checks default
-Static/Online batching, explicit opt-out, and worker propagation using
+Static/Online batching, legacy project consent, explicit opt-out, and worker propagation using
 isolated temporary workspaces.
 
 ## Goal-Plus 长任务与单次 Pi 运行
@@ -112,7 +124,7 @@ isolated temporary workspaces.
 写入失败的待写记录会保留，后续刷盘可重试；插件只重建自己拥有的日志目录。
 Main 和 candidate 的状态仍在各自工作区内，不通过扩大沙箱或读取其他项目日志来凑样本。
 
-## 默认开启的批读（Static / Online / Pi worker）
+## 批读（Static / Online / Pi worker）
 
 正常加载 `extensions/meta-tool.ts` 即会注册 `meta_tool_read_batch`，并由现有
 `bin/pi` 自动传播到 Goal-Plus 原生 Pi worker。Static 和 Online 都默认开启，
@@ -125,7 +137,7 @@ Main 和 candidate 的状态仍在各自工作区内，不通过扩大沙箱或�
 模板不包含训练文件路径、代码或漏洞答案；运行目录中不计为 Online 新学工具。
 用户目录中的同名模板优先于内置版本。
 
-默认配置是 `admission.policy.allow_caller_bound_read_batches=true`。若要关闭，
+批读策略默认为 `admission.policy.allow_caller_bound_read_batches=true`。缺少嵌套调度的 Pi 仍需先按上文授权本地执行。若要关闭批读，
 在当前项目 `.pi/meta-tool/config.json` 中合并：
 
 ```json
