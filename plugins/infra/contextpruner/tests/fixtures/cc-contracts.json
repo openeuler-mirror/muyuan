@@ -1,0 +1,78 @@
+[
+  {
+    "id": "class-helper",
+    "file": "engine.cpp",
+    "entity": "Engine",
+    "question": "Explain Engine and the implementation called by its run method.",
+    "source": "int helper(int x) {\n return x + 1;\n}\nstruct Engine {\n int run(int x) {\n  return helper(x);\n }\n};\n",
+    "keep": [
+      "Engine",
+      "helper"
+    ],
+    "omit": [],
+    "edges": [
+      [
+        "Engine::run",
+        "helper",
+        "invoke"
+      ]
+    ]
+  },
+  {
+    "id": "ambiguous-overload",
+    "file": "ambiguous.cpp",
+    "entity": "run",
+    "question": "Explain run and its overload.",
+    "source": "int parse(int x) {\n return x;\n}\nint parse(double x) {\n return 2;\n}\nint run() {\n return parse(1);\n}\n",
+    "keep": [
+      "run",
+      "parse"
+    ],
+    "omit": [],
+    "edges": [],
+    "selector_phases": [
+      "select"
+    ],
+    "advisory_limitations": true
+  },
+  {
+    "id": "same-file-macro",
+    "file": "macro.c",
+    "entity": "run",
+    "question": "Explain run and the macro it invokes.",
+    "source": "#define DISPATCH(x) handle(x)\nint handle(int x) {\n return x;\n}\nint run() {\n return DISPATCH(1);\n}\n",
+    "keep": [
+      "run",
+      "handle"
+    ],
+    "omit": [],
+    "edges": [
+      [
+        "run",
+        "handle",
+        "invoke"
+      ]
+    ]
+  },
+  {
+    "id": "typed-receiver",
+    "file": "receiver.cpp",
+    "entity": "run",
+    "question": "Explain run and its typed receiver.",
+    "source": "struct A {\n int value() {\n  return 1;\n }\n};\nstruct B {\n int value() {\n  return 2;\n }\n};\nint run() {\n A object;\n return object.value();\n}\n",
+    "keep": [
+      "run",
+      "A::value"
+    ],
+    "omit": [
+      "B::value"
+    ],
+    "edges": [
+      [
+        "run",
+        "A::value",
+        "invoke"
+      ]
+    ]
+  }
+]

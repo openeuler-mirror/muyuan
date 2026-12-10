@@ -1,0 +1,20 @@
+{
+  "harness": "opencode",
+  "tokenizer": "default",
+  "selector": {
+    "baseUrl": "https://your-model-service.example/v1",
+    "modelId": "your-selector-model",
+    "apiKey": "replace-with-your-api-key"
+  },
+  "gate": {},
+  "timeouts": {
+    "selectorMs": 60000,
+    "pruningMs": 120000
+  },
+  "mapping": {
+    "maxFiles": 64,
+    "maxFileBytes": 4194304,
+    "maxTotalBytes": 16777216,
+    "timeoutMs": 2000
+  }
+}

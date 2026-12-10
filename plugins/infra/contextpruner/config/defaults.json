@@ -1,0 +1,30 @@
+{
+  "enabled": true,
+  "activationProtocol": "contextpruner-gate-v1",
+  "gate": {
+    "maxTokens": 64,
+    "timeoutMs": 30000
+  },
+  "timeouts": {
+    "selectorMs": 60000,
+    "pruningMs": 120000
+  },
+  "mapping": {
+    "maxFiles": 64,
+    "maxFileBytes": 4194304,
+    "maxTotalBytes": 16777216,
+    "timeoutMs": 2000
+  },
+  "preselection": {
+    "enabled": true,
+    "minRemovableTokens": 300,
+    "allSeedCoverage": true,
+    "parseErrorScope": "entity",
+    "minRemovableUnits": 2
+  },
+  "purposeRevision": "contextpruner-purpose-v1",
+  "delivery": {
+    "namedOmissions": true,
+    "maxNames": 6
+  }
+}
