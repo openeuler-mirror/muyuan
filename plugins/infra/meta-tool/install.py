@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install project-local meta-tool for Pi and/or Codex, without global settings."""
+"""Install project-local meta-tool for Pi, Codex and OpenCode, without global settings."""
 from __future__ import annotations
 
 import argparse
@@ -109,6 +109,39 @@ def deploy_pi(runtime: Path) -> None:
             raise
 
 
+def opencode_paths(project: Path) -> tuple[Path, Path]:
+    package = destination(project, ".opencode/plugins/bate-meta-tool")
+    state = destination(project, ".meta-tool/opencode")
+    for parent, files in ((package, ("package.json", "index.js")), (state, ("config.json", "catalog.json"))):
+        for name in files:
+            destination(project, str((parent / name).relative_to(project)))
+    if package.exists() and read_object(package / "package.json").get("name") != "bate-opencode":
+        raise ValueError("OpenCode plugin directory belongs to another package")
+    return package, state
+
+
+def deploy_opencode(project: Path, mode: str | None) -> None:
+    package, state = opencode_paths(project)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config = read_object(state / "config.json")
+    config.setdefault("mode", "static")
+    config.setdefault("approved_meta_tools", {})
+    config.setdefault("codemode", False)
+    if mode:
+        config["mode"] = mode
+    if config["mode"] not in {"static", "online"}:
+        raise ValueError("OpenCode mode must be static or online")
+    if not (state / "catalog.json").exists():
+        write_object(state / "catalog.json", {"meta_tools": []})
+    write_object(state / "config.json", config)
+    package.mkdir(parents=True, exist_ok=True)
+    source = SOURCE / "integrations/opencode"
+    for name in ("package.json", "index.js"):
+        with tempfile.NamedTemporaryFile(dir=package, delete=False) as tmp:
+            tmp.write((source / name).read_bytes())
+        os.replace(tmp.name, package / name)
+
+
 def install(args: argparse.Namespace) -> dict:
     project = args.project.expanduser().resolve(strict=True)
     if not project.is_dir():
@@ -119,6 +152,8 @@ def install(args: argparse.Namespace) -> dict:
         destination(project, relative)
     if runtime.exists() and read_object(marker).get("format") != FORMAT:
         raise ValueError(".meta-tool exists but is not owned by this installer")
+    if getattr(args, "opencode", False):
+        opencode_paths(project)
     pi_values = pi_configuration(project, runtime) if args.pi else None
     if args.codex:
         for path in (".bate-codex", ".agents/plugins/marketplace.json", ".codex/config.toml"):
@@ -127,7 +162,7 @@ def install(args: argparse.Namespace) -> dict:
     traces = [str(path.expanduser().resolve()) for path in args.trace_file]
     if len(set(traces)) > 64:
         raise ValueError("At most 64 explicit trace files are supported")
-    targets = [name for name in ("pi", "codex") if getattr(args, name)]
+    targets = [name for name in ("pi", "codex", "opencode") if getattr(args, name, False)]
     report = {"project": str(project), "targets": targets, "runtime": str(runtime),
               "dry_run": args.dry_run, "global_settings_changed": False}
     if args.dry_run:
@@ -156,6 +191,8 @@ def install(args: argparse.Namespace) -> dict:
         for path in traces:
             command.extend(["--trace-file", path])
         subprocess.run(command, check=True)
+    if getattr(args, "opencode", False):
+        deploy_opencode(project, getattr(args, "opencode_mode", None))
     if pi_values:
         # Re-read to preserve unrelated settings changed while pip/npm were running.
         settings, pi_config = pi_configuration(project, runtime)
@@ -167,13 +204,17 @@ def install(args: argparse.Namespace) -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pi", action="store_true", help="Install Pi package (default if no host selected)")
+    parser.add_argument("--opencode", action="store_true", help="Install the OpenCode V2 project plugin")
+    parser.add_argument("--opencode-mode", choices=["static", "online"], help="Default: preserve mode or use static on first install")
     parser.add_argument("--codex", action="store_true", help="Install Codex Skill + MCP plugin")
     parser.add_argument("--project", type=Path, default=Path.cwd(), help="Target project (default: current directory)")
     parser.add_argument("--config", type=Path, help="Codex only: existing BATE MCP configuration")
     parser.add_argument("--trace-file", type=Path, action="append", default=[], help="Codex only: explicit Online input; repeatable")
     parser.add_argument("--dry-run", action="store_true", help="Show targets without installing dependencies or writing files")
     args = parser.parse_args(argv)
-    if not args.pi and not args.codex:
+    if args.opencode_mode and not args.opencode:
+        parser.error("--opencode-mode requires --opencode")
+    if not (args.pi or args.codex or args.opencode):
         args.pi = True
     if (args.config or args.trace_file) and not args.codex:
         parser.error("--config and --trace-file require --codex; Pi records its own tool events")
@@ -182,7 +223,10 @@ def main(argv=None) -> int:
     try:
         print(json.dumps(install(args), ensure_ascii=False, indent=2))
         if not args.dry_run:
-            print("Open a new trusted project session. Pi: /meta-tool; Codex: select meta-tool from / or use $meta-tool on.")
+            if args.opencode:
+                print("OpenCode: start opencode in the project to load the local BATE plugin.")
+            if args.pi or args.codex:
+                print("Open a new trusted project session. Pi: /meta-tool; Codex: select meta-tool from / or use $meta-tool on.")
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"meta-tool install: {exc}", file=sys.stderr)

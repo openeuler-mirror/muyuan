@@ -41,7 +41,7 @@ def main():
                 command.append("--no-extensions")
             # Main loads only through the actual generated project package setting.
             command += ["--offline", "--approve", "--no-session", "--no-skills", "--no-prompt-templates",
-                        "--no-themes", "--no-context-files", "--provider", "openai", "--model", "gpt-4o-mini",
+                        "--no-themes", "--no-context-files", "--provider", "bate-probe", "--model", "probe",
                         "--thinking", "off", "--mode", "json", "--extension", str(probe), "--print", "probe"]
             result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, timeout=60)
             records = []

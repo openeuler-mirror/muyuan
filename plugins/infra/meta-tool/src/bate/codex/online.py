@@ -125,8 +125,30 @@ def _atomic_json(path, value):
         Path(temporary).unlink(missing_ok=True)
 
 
+def online_policy_id(settings):
+    return hashlib.sha256(stable_json({
+        "online": settings["online"], "bindings": settings["bindings"]}).encode()).hexdigest()
+
+
+def read_checkpoint(root, policy_id):
+    path = root / "current.json"
+    if path.exists():
+        record = json.loads(path.read_text())
+        if not isinstance(record, dict) or record.get("format") != "bate-codex-online-v1":
+            raise ValueError("Unknown online checkpoint format")
+        if record.get("policy_id") == policy_id:
+            if (not isinstance(record.get("meta_tools"), list)
+                    or not all(isinstance(record.get(k), str) and record[k] for k in ("input_digest", "version"))
+                    or not all(type(record.get(k)) is int and record[k] >= 0 for k in ("segments", "sessions"))):
+                raise ValueError("Incomplete online checkpoint")
+            return record
+    return None
+
+
 class OnlineLearner:
-    def __init__(self, settings):
+    def __init__(self, settings, *, evidence_reader=read_evidence, origin="codex_online", wait_for_writer=False):
+        self.evidence_reader = evidence_reader
+        self.origin = origin
         self.config = settings["online"]
         self.root = Path(self.config["state_dir"])
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -136,12 +158,11 @@ class OnlineLearner:
         fd = os.open(self.root / "writer.lock", os.O_CREAT | os.O_RDWR, 0o600)
         self._lease = os.fdopen(fd, "w")
         try:
-            fcntl.flock(self._lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(self._lease, fcntl.LOCK_EX if wait_for_writer else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lease.close()
             raise ValueError("Online state directory already has a writer") from None
-        self.policy_id = hashlib.sha256(stable_json({
-            "online": self.config, "bindings": settings["bindings"]}).encode()).hexdigest()
+        self.policy_id = online_policy_id(settings)
         self.digest = None
         self.version = None
         self.specs = []
@@ -155,16 +176,12 @@ class OnlineLearner:
         self._lease.close()
 
     def restore(self):
-        path = self.root / "current.json"
-        if path.exists():
-            record = json.loads(path.read_text())
-            if record.get("format") != "bate-codex-online-v1":
-                raise ValueError("Unknown online checkpoint format")
-            if record.get("policy_id") == self.policy_id:
-                from ..spec import MetaToolSpec
-                self.specs = [MetaToolSpec.from_dict(s) for s in record["meta_tools"]]
-                self.digest, self.version = record["input_digest"], record["version"]
-                self.segments, self.sessions = record["segments"], record["sessions"]
+        record = read_checkpoint(self.root, self.policy_id)
+        if record is not None:
+            from ..spec import MetaToolSpec
+            self.specs = [MetaToolSpec.from_dict(s) for s in record["meta_tools"]]
+            self.digest, self.version = record["input_digest"], record["version"]
+            self.segments, self.sessions = record["segments"], record["sessions"]
 
     async def _extract(self, traces, allowed):
         with tempfile.TemporaryDirectory(prefix="extract-", dir=self.root) as directory:
@@ -197,7 +214,7 @@ class OnlineLearner:
     async def refresh(self, allowed):
         async with self._lock:
             try:
-                traces = read_evidence(self.config["trace_files"], allowed)
+                traces = self.evidence_reader(self.config["trace_files"], allowed)
                 sessions = {t.metadata["session_id"] for t in traces}
                 digest = hashlib.sha256(stable_json({
                     "policy": self.policy_id, "allowed": sorted(allowed),
@@ -222,7 +239,7 @@ class OnlineLearner:
                         continue
                     selected.append(replace(spec, metadata={**spec.metadata,
                         "distinct_sessions": count, "execution_guard": "none",
-                        "catalog_origin": "codex_online", "task_success_verified": False,
+                        "catalog_origin": self.origin, "task_success_verified": False,
                         "evidence": "completed-turn-primitives", "lifecycle_state": "provisional"}))
                 # An empty extraction does not erase a useful previous version.
                 specs = selected or self.specs

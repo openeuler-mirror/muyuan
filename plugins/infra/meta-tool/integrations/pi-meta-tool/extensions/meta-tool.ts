@@ -9,6 +9,7 @@ import type {
 	AgentToolUpdateCallback,
 	ExtensionAPI,
 	ExtensionContext,
+	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
 	createBashToolDefinition,
@@ -25,6 +26,7 @@ import { directExecutionAllowed, executeDirectMetaTool } from "../src/direct-exe
 import { isCallerBoundReadBatch } from "../src/read-batches.ts";
 import { loadExecutionUserCatalog } from "../src/read-batch-catalog.ts";
 import { registerReadBatch } from "./read-batch.ts";
+import { canOfferCompositions, executionDispatcher, programmaticCallTool, type ToolCallContext } from "../src/pi-tool-call.ts";
 import {
 	degradedFingerprints,
 	loadCatalogHealth,
@@ -121,6 +123,8 @@ const RUN_PARAMETERS = Type.Object({
 	),
 });
 
+export type MetaToolRunner = ToolDefinition<typeof RUN_PARAMETERS>["execute"];
+
 const SEARCH_PARAMETERS = Type.Object({
 	query: Type.String({
 		description: "Current task or workflow intent to retrieve meta-tools for",
@@ -149,12 +153,6 @@ interface ExecutableTool {
 	): Promise<AgentToolResult<unknown>>;
 }
 
-type ProgrammaticCallTool = (
-	toolName: string,
-	args: Record<string, unknown>,
-	signal?: AbortSignal,
-) => Promise<AgentToolResult<unknown> & { isError: boolean }>;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -179,19 +177,10 @@ function createToolMap(
 	);
 }
 
-function programmaticCallTool(
-	pi: ExtensionAPI,
-): ProgrammaticCallTool | undefined {
-	const candidate = (pi as unknown as { callTool?: ProgrammaticCallTool })
-		.callTool;
-	return typeof candidate === "function" ? candidate.bind(pi) : undefined;
-}
-
 /**
  * Return every primitive visible in the current Pi session. This is an
- * observation set, not an execution guarantee: an upstream Pi without
- * ExtensionAPI.callTool can report extension tools here while still being
- * unable to invoke them from meta_tool_run.
+ * observation set. Older Pi releases can list third-party tools without
+ * exposing an API to invoke them inside another tool.
  */
 function observedToolNames(
 	pi: ExtensionAPI,
@@ -213,10 +202,30 @@ function executableToolNames(
 	pi: ExtensionAPI,
 	providers: McpProviderManager,
 	observed = observedToolNames(pi, providers),
+	ctx?: ExtensionContext,
 ): Set<string> {
 	if (programmaticCallTool(pi)) return observed;
+	const toolContext = ctx as ToolCallContext | undefined;
+	if (typeof toolContext?.executeTool === "function" && toolContext.tools) {
+		return new Set(toolContext.tools.map(tool => tool.name).filter(name => observed.has(name)));
+	}
+	const definitions = pi.getAllTools() as {
+		name: string;
+		exposure?: string;
+		sourceInfo?: { source: string };
+	}[];
+	const active = new Set(pi.getActiveTools());
+	// Command and lifecycle contexts have no ctx.tools. Mirror Pi's nested tool loadout.
+	if (definitions.some(tool => tool.exposure !== undefined)) {
+		return new Set(definitions.filter(tool => observed.has(tool.name) && (
+			tool.exposure === "deferred" || tool.exposure === "codemode" ||
+			(tool.exposure === "direct" && active.has(tool.name))
+		)).map(tool => tool.name));
+	}
+	// Never use a local SDK definition in place of a disabled or replaced legacy built-in.
+	const builtins = new Set(definitions.filter(tool => tool.sourceInfo?.source === "builtin").map(tool => tool.name));
 	return new Set([
-		...LEGACY_SUPPORTED_TOOL_NAMES.filter((name) => observed.has(name)),
+		...LEGACY_SUPPORTED_TOOL_NAMES.filter(name => builtins.has(name) && active.has(name) && observed.has(name)),
 		...providers.executableToolNames(),
 	]);
 }
@@ -350,11 +359,12 @@ async function findSearchMatches(
 	options: {
 		requiredTools?: Set<string>;
 		topK?: number;
+		context?: ExtensionContext;
 	} = {},
 ): Promise<SearchResult> {
 	const config = await loadConfig(cwd, PACKAGE_ROOT);
 	const manifest = await loadCatalogManifest(cwd);
-	const supportedTools = executableToolNames(pi, providers);
+	const supportedTools = executableToolNames(pi, providers, undefined, options.context);
 	const profile = await detectProjectProfile({
 		cwd,
 		toolNames: supportedTools,
@@ -629,7 +639,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 				// Pi applies setActiveTools to the next model turn, including
 				// turns in the same long-running user task.
 				activateMetaTools(pi, shouldExposeMetaTools({
-					enabled: state.enabled,
+					enabled: state.enabled && canOfferCompositions(pi, ctx, config.admission),
 					trusted: ctx.isProjectTrusted(),
 					activeCatalogSize: catalog.meta_tools.length,
 					minActiveCatalogSize: config.routing.minActiveCatalogSize,
@@ -728,7 +738,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 				providers,
 				ctx.cwd,
 				params.query,
-				{ requiredTools, topK: requestedTopK },
+				{ requiredTools, topK: requestedTopK, context: ctx },
 			);
 			return {
 				content: [
@@ -751,7 +761,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerTool({
+	const runner = {
 		name: META_TOOL_RUN_NAME,
 		label: "Meta-tool Runner",
 		description:
@@ -767,6 +777,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 			requireMetaToolAccess(state, ctx, "execution");
 
 			const config = await loadConfig(ctx.cwd, PACKAGE_ROOT);
+			const callTool = params.dryRun === true ? undefined : executionDispatcher(pi, ctx, config.admission);
 			const catalog =
 				params.catalogScope === "user"
 					? await loadExecutionUserCatalog(config)
@@ -791,7 +802,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 				throw new Error(
 					`Meta-tool fingerprint mismatch for ${spec.name}; search again before execution.`,
 				);
-			const supportedTools = executableToolNames(pi, providers);
+			const supportedTools = executableToolNames(pi, providers, undefined, ctx);
 			const unsupported = unsupportedTools(spec, supportedTools);
 			if (unsupported.length > 0)
 				throw new Error(
@@ -883,7 +894,6 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 						spec,
 						fingerprint,
 					});
-			const callTool = programmaticCallTool(pi);
 			const legacyTools = callTool ? undefined : createToolMap(ctx.cwd);
 			onUpdate?.({
 				content: [{ type: "text", text: `Meta-tool executing ${spec.name}` }],
@@ -1060,7 +1070,8 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 				throw error;
 			}
 		},
-	});
+	} satisfies ToolDefinition<typeof RUN_PARAMETERS>;
+	pi.registerTool(runner);
 
 	pi.on("session_start", async (_event, ctx) => {
 		closing = false;
@@ -1079,7 +1090,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 		activateMetaTools(
 			pi,
 			shouldExposeMetaTools({
-				enabled: state.enabled,
+				enabled: state.enabled && canOfferCompositions(pi, ctx, sessionConfig.admission),
 				trusted: ctx.isProjectTrusted(),
 				activeCatalogSize: sessionCatalog.meta_tools.length,
 				minActiveCatalogSize: sessionConfig.routing.minActiveCatalogSize,
@@ -1204,7 +1215,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 		const manifest = await loadCatalogManifest(ctx.cwd);
 		const catalog = await effectiveCatalog(ctx.cwd, config);
 		const exposeMetaTools = shouldExposeMetaTools({
-			enabled: state.enabled,
+			enabled: state.enabled && canOfferCompositions(pi, ctx, config.admission),
 			trusted: ctx.isProjectTrusted(),
 			activeCatalogSize: catalog.meta_tools.length,
 			minActiveCatalogSize: config.routing.minActiveCatalogSize,
@@ -1406,7 +1417,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 					activateMetaTools(
 						pi,
 						shouldExposeMetaTools({
-							enabled: autoEnabled,
+							enabled: autoEnabled && canOfferCompositions(pi, ctx, config.admission),
 							trusted: ctx.isProjectTrusted(),
 							activeCatalogSize: exposedCatalog.meta_tools.length,
 							minActiveCatalogSize: config.routing.minActiveCatalogSize,
@@ -1692,7 +1703,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 				activateMetaTools(
 					pi,
 					shouldExposeMetaTools({
-						enabled: true,
+						enabled: canOfferCompositions(pi, ctx, config.admission),
 						trusted: ctx.isProjectTrusted(),
 						activeCatalogSize: catalog.meta_tools.length,
 						minActiveCatalogSize: config.routing.minActiveCatalogSize,
@@ -1770,6 +1781,11 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 			const degraded = Object.values(health.records).filter(
 				(record) => record.state === "degraded",
 			).length;
+			const dispatcher = programmaticCallTool(pi) ? "ExtensionAPI.callTool" :
+				pi.getAllTools().some(tool => "exposure" in tool) ? "ctx.executeTool (session-callable tools)" :
+				(await loadConfig(ctx.cwd, PACKAGE_ROOT)).admission.allow_legacy_unhooked_execution === true
+					? "SDK built-ins + connected MCP providers (project opt-in, no inner tool_call hooks)"
+					: "unavailable (no nested dispatch and no project opt-in)";
 			ctx.ui.notify(
 				`${formatStatus(
 					ctx.cwd,
@@ -1777,7 +1793,7 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 					await loadProjectCatalog({ cwd: ctx.cwd }),
 					await loadDiscoveredCatalog(ctx.cwd),
 					await loadReport(ctx.cwd),
-				)}\ncatalog version: v${manifest?.activeVersion ?? 0}\nonline extraction: ${onlineStatus?.state ?? "not-run"}${onlineStatus ? ` (${onlineStatus.reason})` : ""}\ndegraded workflows: ${degraded}\nregistry execution: ${programmaticCallTool(pi) ? "ExtensionAPI.callTool (all registered tools)" : "compatibility mode (seven built-ins + connected MCP providers)"}\n${formatMcpProviderStatus(providers.status())}`,
+				)}\ncatalog version: v${manifest?.activeVersion ?? 0}\nonline extraction: ${onlineStatus?.state ?? "not-run"}${onlineStatus ? ` (${onlineStatus.reason})` : ""}\ndegraded workflows: ${degraded}\nregistry execution: ${dispatcher}\n${formatMcpProviderStatus(providers.status())}`,
 				"info",
 			);
 		},
@@ -1785,5 +1801,5 @@ export default function metaToolExtension(pi: ExtensionAPI) {
 
 	// Shared by Static and Online, including native Pi workers that load only
 	// this extension through the existing worker propagation wrapper.
-	registerReadBatch(pi);
+	registerReadBatch(pi, runner.execute);
 }

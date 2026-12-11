@@ -65,6 +65,7 @@ const DEFAULT_ADMISSION_POLICY: Record<string, unknown> = {
 };
 
 const DEFAULT_ADMISSION: Record<string, unknown> = {
+	allow_legacy_unhooked_execution: false,
 	read_only_tools: ["read", "grep", "find", "ls"],
 	min_distinct_sessions: 2,
 	allow_noninteractive_guarded_execution: false,

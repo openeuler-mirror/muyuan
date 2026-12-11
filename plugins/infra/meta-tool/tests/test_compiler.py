@@ -435,3 +435,13 @@ def test_compiler_does_not_bind_fields_that_only_share_a_constant_value():
     assert result.specs[0].metadata["internal_data_flows"] == 1
     assert result.specs[0].metadata["observed_internal_data_flows"] == 2
     assert result.specs[0].metadata["constant_data_flows"] == 1
+
+
+def test_reused_input_is_required_once_and_executes():
+    traces = [Trace(str(i), (ToolCall("read", {"path": path}, "part one"),
+                             ToolCall("read", {"path": path}, "part two")))
+              for i, path in enumerate(("a.txt", "b.txt", "c.txt"))]
+    spec = _compile_traces(traces).specs[0]
+    assert spec.input_schema["required"] == ["path"]
+    result = MetaToolExecutor({"read": lambda path: path}).execute(spec, {"path": "new.txt"})
+    assert len(result.steps) == 2

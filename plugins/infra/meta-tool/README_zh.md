@@ -20,10 +20,10 @@ BATE（Branch-Aware Template Extraction，分支感知模板提取）从重复�
 
 已有 JSON 轨迹和工具目录的格式保持兼容，无需转换；执行时仍需通过准入及输入校验。
 
-## Pi / Codex：统一一条命令安装
+## Pi、Codex 与 OpenCode 项目安装
 
 需要 Linux/macOS、Python 3.11+。Pi 还需要 Node.js 22.18+、npm 和已安装的 Pi；
-Codex 需要支持项目级本地插件的客户端。安装器不负责安装宿主本身。
+Codex 需要支持项目级本地插件的客户端。OpenCode 2.x 使用 V2 服务端插件接口，批读和组合执行需要 2.0.29 起提供的权限检查接口。安装器不负责安装宿主本身。
 从本插件目录运行，将 `/绝对路径/你的项目` 替换为要使用 meta-tool 的项目：
 
 ```bash
@@ -31,24 +31,32 @@ Codex 需要支持项目级本地插件的客户端。安装器不负责安装�
 python3 install.py --pi --project /绝对路径/你的项目
 python3 install.py --codex --project /绝对路径/你的项目
 
-# 同一项目同时安装两个宿主
-python3 install.py --pi --codex --project /绝对路径/你的项目
+python3 install.py --opencode --project /绝对路径/你的项目
+
+# 同一项目同时安装三个宿主
+python3 install.py --pi --codex --opencode --project /绝对路径/你的项目
 
 # 只预览目标，不安装依赖、不写文件
-python3 install.py --pi --codex --project /绝对路径/你的项目 --dry-run
+python3 install.py --pi --codex --opencode --project /绝对路径/你的项目 --dry-run
 ```
 
-通过 `--pi` / `--codex` 选择宿主；不选宿主时默认为 Pi，不传 `--project` 时安装到当前目录。
-两个宿主都使用**项目级安装**，不改用户全局模型、API key 或信任设置。
+通过 `--pi`、`--codex`、`--opencode` 选择宿主；不选宿主时默认为 Pi，不传 `--project` 时安装到当前目录。
+三个宿主都使用**项目级安装**，不改用户全局模型、API key 或信任设置。
 Codex 使用 Skill＋MCP 入口。
 
 命令自动创建 `.meta-tool/.venv/`，安装 BATE Python 包；Pi 还会复制插件并运行
 `npm ci --ignore-scripts`，Codex 会安装 MCP 依赖并生成插件清单。
 不需要先手动执行 `pip install -e '.[dev]'` 或 `npm ci`。安装需要访问 Python/npm
 包源，不调用模型；现有的 Pi Online、批读和执行策略保持不变。
-源码修改后，先关闭目标项目中的 Pi/Codex 会话，再运行同一安装命令更新副本。
-重复安装不会重复注册；已安装副本不依赖原 checkout。可以分两次安装两个宿主，
+源码修改后，先关闭目标项目中相关宿主的会话，再运行同一安装命令更新副本。
+重复安装不会重复注册；已安装副本不依赖原 checkout。可以分别安装不同宿主，
 但共用同一个 Python 环境，升级任意一端也会更新共用的 BATE 包。
+
+### OpenCode 2.x
+
+安装后进入目标项目运行 `opencode`。首次默认使用 Static 和 2/3/4 段批读。
+要采集当前项目的原生工具调用并学习组合，安装时加 `--opencode-mode online`。Online 全流程已在 2.0.29、2.1.0、2.2.6 和 2.2.7 实测通过。
+各版本实测结果、旧轨迹导入、静态目录审批和 Code Mode 用法见 [OpenCode 使用说明](integrations/opencode/README.md)。
 
 ### Codex 安装产物
 
@@ -165,6 +173,14 @@ pi
 设置。Pi 按自己的项目信任机制加载它；不需要再传 `--extension`，也不要带
 `--no-extensions`。不要同时在全局配置或启动参数加载另一份 meta-tool。
 
+Pi 按宿主接口执行批读和组合。插件优先使用 `pi.callTool`，也支持官方 Pi 1.5.2 的
+`ctx.executeTool`。宿主逐步调度原子工具，工具钩子可以拒绝其中的读取。
+
+官方 Pi 0.84.2 缺少嵌套调度接口，默认使用 Pi 的普通工具。若项目允许插件直接调用已启用的
+SDK 内置工具和插件连接的 MCP 工具，可在受信项目的 `.pi/meta-tool/config.json` 中设置
+`admission.allow_legacy_unhooked_execution` 为布尔值 `true`。这会启用本地组合和 2–4 段批读。
+此时 Pi 的 `tool_call` 钩子只能检查外层调用。逐步依赖这些钩子实施访问控制的项目应保留默认值。
+
 | 位置（相对于目标项目） | 用途 |
 | --- | --- |
 | `.meta-tool/.venv/` | BATE 算法及 Python 依赖 |
@@ -204,8 +220,8 @@ python -m pytest
 python3 tests/smoke_host_install.py --project /绝对路径/已安装的测试项目 --pi /绝对路径/pi
 ```
 
-该检查验证安装后的自动加载、`/meta-tool` 注册、主控/worker 的 2/3/4 段批读和
-Python 提取桥接；测试扩展禁止模型请求。需要先用统一安装器为测试项目安装 Pi。
+该检查验证安装后的自动加载、`/meta-tool` 注册、主控/worker 的批读行为和 Python 提取桥接。
+无嵌套调度的宿主默认应拒绝组合调用。测试使用本地模拟模型。需要先用统一安装器为测试项目安装 Pi。
 
 测试使用合成轨迹和本地 MCP，不调用模型。
 [Codex 详细说明](integrations/codex/README.md)覆盖手动注册、审核与轨迹格式；
