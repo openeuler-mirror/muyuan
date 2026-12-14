@@ -1,0 +1,17 @@
+{
+  "name": "contextpruner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Purpose-aware source context pruning for OpenCode, Pi, Claude Code, and Codex",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "effect": "4.2.1",
+    "sh-syntax": "0.8.4"
+  },
+  "scripts": {
+    "test": "node scripts/test.mjs"
+  }
+}

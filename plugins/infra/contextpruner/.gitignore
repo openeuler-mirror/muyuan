@@ -1,0 +1,17 @@
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.tmp/
+.cache/
+*.tar.gz
+.DS_Store
+Thumbs.db
+.venv/
+.env
+.env.*
+contextpruner-audit/
+contextpruner.local.json
+
+# Local tokenizer download helper.
+/scripts/fetch_tokenizer.py

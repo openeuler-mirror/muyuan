@@ -1,0 +1,9 @@
+{
+  "name": "Qwen/QwQ-32B tokenizer",
+  "revision": "976055f8c83f394f35dbd3ab09a285a984907bd0",
+  "url": "https://huggingface.co/Qwen/QwQ-32B/resolve/976055f8c83f394f35dbd3ab09a285a984907bd0/tokenizer.json",
+  "sha256": "19564a48c4f71a2a1b937cce34c737a1e662b171c5f5d7edf641a15cd896f07d",
+  "bytes": 7032399,
+  "license": "Apache-2.0",
+  "licenseUrl": "https://huggingface.co/Qwen/QwQ-32B/blob/976055f8c83f394f35dbd3ab09a285a984907bd0/LICENSE"
+}
